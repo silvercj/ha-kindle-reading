@@ -15,6 +15,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
+from .amazon_auth import async_exchange_cookies
 from .api import (
     BookProgress,
     KindleAuthError,
@@ -27,9 +28,13 @@ from .api import (
 from .const import (
     CONF_BOOKS_TO_CHECK,
     CONF_COOKIES,
+    CONF_COOKIES_REFRESHED,
     CONF_FINISHED_THRESHOLD,
     CONF_READING_SPEED,
+    CONF_REFRESH_TOKEN,
+    CONF_REGION,
     CONF_SCAN_INTERVAL,
+    COOKIE_REFRESH_DAYS,
     DEFAULT_BOOKS_TO_CHECK,
     DEFAULT_FINISHED_THRESHOLD,
     DEFAULT_READING_SPEED,
@@ -181,12 +186,57 @@ class KindleCoordinator(DataUpdateCoordinator[KindleData]):
         _LOGGER.debug("Library returned %d books, checked %d", len(library), len(targets))
         return results
 
+    @property
+    def _refresh_token(self) -> str | None:
+        return self.config_entry.data.get(CONF_REFRESH_TOKEN)
+
+    def _cookies_due(self) -> bool:
+        stamp = self.config_entry.data.get(CONF_COOKIES_REFRESHED)
+        when = dt_util.parse_datetime(stamp) if stamp else None
+        return when is None or dt_util.utcnow() - when > timedelta(days=COOKIE_REFRESH_DAYS)
+
+    async def _async_refresh_cookies(self) -> None:
+        """Mint fresh cookies from the device's refresh token."""
+        try:
+            cookies = await async_exchange_cookies(
+                self.config_entry.data[CONF_REGION], self._refresh_token or ""
+            )
+        except KindleAuthError as err:
+            raise ConfigEntryAuthFailed(
+                "Amazon no longer accepts this Home Assistant device. Sign in again."
+            ) from err
+        except KindleError as err:
+            raise UpdateFailed(f"Could not refresh Amazon cookies: {err}") from err
+        self.client.replace_cookies(cookies)
+        self.hass.config_entries.async_update_entry(
+            self.config_entry,
+            data={
+                **self.config_entry.data,
+                CONF_COOKIES: cookies,
+                CONF_COOKIES_REFRESHED: dt_util.utcnow().isoformat(),
+            },
+        )
+        _LOGGER.debug("Refreshed Amazon cookies from the device token")
+
     async def _async_update_data(self) -> KindleData:
         state = await self._load_state()
         count = self._books_to_check
+        if self._refresh_token and self._cookies_due():
+            await self._async_refresh_cookies()
         try:
-            fetched = await self._fetch(count, state)
+            try:
+                fetched = await self._fetch(count, state)
+            except KindleAuthError:
+                if not self._refresh_token:
+                    raise
+                # Cookies were signed out early: mint new ones and try once more.
+                await self._async_refresh_cookies()
+                fetched = await self._fetch(count, state)
         except KindleAuthError as err:
+            if self._refresh_token:
+                raise ConfigEntryAuthFailed(
+                    "Amazon refused fresh cookies from this device. Sign in again."
+                ) from err
             raise ConfigEntryAuthFailed(
                 "Amazon sign-in expired. Paste fresh cookies to reconnect."
             ) from err

@@ -237,6 +237,15 @@ class KindleClient:
         """Close the HTTP session."""
         await self._session.close()
 
+    def replace_cookies(self, cookies: dict[str, str]) -> None:
+        """Swap in a fresh set of sign-in cookies (from a token exchange)."""
+        self._session.cookies.clear()
+        for name, value in cookies.items():
+            self._session.cookies.set(name, value, domain=self._cookie_domain)
+        self._session_id_header = cookies.get("session-id")
+        # The reader session token belongs to the old cookies.
+        self._adp_token = None
+
     def current_cookies(self) -> dict[str, str]:
         """Cookies as they stand now, including any Amazon has rotated."""
         found: dict[str, str] = {}
