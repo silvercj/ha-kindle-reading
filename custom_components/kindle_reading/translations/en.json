@@ -3,20 +3,38 @@
     "step": {
       "user": {
         "title": "Connect your Kindle library",
-        "description": "Uses the same private endpoints as the Kindle Cloud Reader, with your own Amazon sign-in cookies. Read-only. Open a book at read.amazon.co.uk, then copy the cookie request header from that page's request in your browser's dev tools (see the README). The device token is only needed for older Cloud Reader versions; leave it empty.",
+        "description": "Reads your Kindle reading position from the same private endpoints as the Kindle Cloud Reader. Read-only. Pick your Amazon store.",
         "data": {
-          "region": "Amazon store",
+          "region": "Amazon store"
+        }
+      },
+      "method": {
+        "title": "How should Home Assistant sign in?",
+        "data": {
+          "method": "Sign-in method"
+        },
+        "data_description": {
+          "method": "Amazon sign-in registers Home Assistant as a device on your account and renews its cookies by itself, so it keeps working. Pasted cookies stop working after about two weeks."
+        }
+      },
+      "amazon_login": {
+        "title": "Sign in to Amazon",
+        "description": "1. Open this link in a browser and sign in to Amazon (with your 2FA code if asked): [Sign in to Amazon]({url})\n2. You end up on a blank or 'page not found' Amazon page. That's expected.\n3. Copy that page's whole address (it contains `openid.oa2.authorization_code`) and paste it below within a few minutes.\n\nYour password never passes through Home Assistant. Amazon will list a new device (shown as an Audible app); removing it there signs Home Assistant out.",
+        "data": {
+          "login_url": "Address of the page you landed on"
+        }
+      },
+      "cookies": {
+        "title": "Paste Cookie header",
+        "description": "Open a book at read.amazon.co.uk (or your store's reader), then copy the cookie request header from that page's request in your browser's dev tools (see the README). These cookies stop working after about two weeks. The device token is only needed for older Cloud Reader versions; leave it empty.",
+        "data": {
           "cookies": "Cookie header from read.amazon.*",
           "device_token": "Device token (optional; the whole getDeviceToken URL is fine)"
         }
       },
       "reauth_confirm": {
         "title": "Reconnect your Kindle library",
-        "description": "Amazon signed this session out. Paste a fresh Cookie header from the Kindle Cloud Reader. The device token can usually stay the same.",
-        "data": {
-          "cookies": "Cookie header from read.amazon.*",
-          "device_token": "Device token (optional)"
-        }
+        "description": "Amazon stopped accepting this sign-in. Sign in again on the next screen. Choose Amazon sign-in so it keeps working."
       }
     },
     "error": {
@@ -25,11 +43,15 @@
       "invalid_device_token": "Amazon wouldn't share reading progress. Add (or refresh) the device token from the getDeviceToken request.",
       "blocked": "Amazon returned a bot check instead of data. Try again later.",
       "cannot_connect": "Could not reach Amazon.",
-      "unknown": "Unexpected error. Check the logs."
+      "unknown": "Unexpected error. Check the logs.",
+      "invalid_login_url": "That address has no authorization code. Copy the full address of the page Amazon showed after you signed in.",
+      "login_failed": "Amazon refused the sign-in. The code only works once and for a few minutes, so use the new link above and paste the address straight away.",
+      "reader_rejected": "Amazon signed in, but the Kindle Cloud Reader didn't accept the new device's cookies. Use pasted cookies instead, and please open an issue."
     },
     "abort": {
       "already_configured": "This Amazon account is already set up.",
-      "reauth_successful": "Reconnected."
+      "reauth_successful": "Reconnected.",
+      "reconfigure_successful": "Sign-in updated."
     }
   },
   "options": {
@@ -61,6 +83,12 @@
         "au": "Amazon.com.au",
         "in": "Amazon.in",
         "jp": "Amazon.co.jp"
+      }
+    },
+    "method": {
+      "options": {
+        "sign_in": "Sign in with Amazon (recommended, stays signed in)",
+        "cookies": "Paste cookies from the browser (expires after about two weeks)"
       }
     }
   },

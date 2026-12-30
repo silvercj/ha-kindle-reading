@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import logging
+
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
-from .api import KindleClient
-from .const import CONF_COOKIES, CONF_DEVICE_TOKEN, CONF_REGION, REGIONS
+from .amazon_auth import async_deregister
+from .api import KindleClient, KindleError
+from .const import CONF_COOKIES, CONF_DEVICE_TOKEN, CONF_REFRESH_TOKEN, CONF_REGION, REGIONS
 from .coordinator import KindleCoordinator
+
+_LOGGER = logging.getLogger(__name__)
 
 PLATFORMS = [Platform.SENSOR]
 
@@ -39,3 +44,17 @@ async def async_unload_entry(hass: HomeAssistant, entry: KindleConfigEntry) -> b
     if unloaded:
         await entry.runtime_data.client.async_close()
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: KindleConfigEntry) -> None:
+    """Remove the Home Assistant device from the Amazon account."""
+    refresh_token = entry.data.get(CONF_REFRESH_TOKEN)
+    if not refresh_token:
+        return
+    try:
+        await async_deregister(entry.data[CONF_REGION], refresh_token)
+    except KindleError as err:
+        _LOGGER.warning(
+            "Could not remove the device from your Amazon account (%s). "
+            "Remove it under Manage Your Content and Devices.", err
+        )

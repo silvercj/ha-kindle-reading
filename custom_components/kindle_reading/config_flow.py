@@ -9,6 +9,8 @@ from typing import Any
 import voluptuous as vol
 
 from homeassistant.config_entries import (
+    SOURCE_REAUTH,
+    SOURCE_RECONFIGURE,
     ConfigEntry,
     ConfigFlow,
     ConfigFlowResult,
@@ -26,6 +28,15 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
 )
 
+from homeassistant.util import dt as dt_util
+
+from .amazon_auth import (
+    LoginRequest,
+    async_deregister,
+    async_register_device,
+    build_login_url,
+    parse_authorization_code,
+)
 from .api import (
     KindleAuthError,
     KindleBlockedError,
@@ -39,9 +50,11 @@ from .api import (
 from .const import (
     CONF_BOOKS_TO_CHECK,
     CONF_COOKIES,
+    CONF_COOKIES_REFRESHED,
     CONF_DEVICE_TOKEN,
     CONF_FINISHED_THRESHOLD,
     CONF_READING_SPEED,
+    CONF_REFRESH_TOKEN,
     CONF_REGION,
     CONF_SCAN_INTERVAL,
     DEFAULT_BOOKS_TO_CHECK,
@@ -57,6 +70,18 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 _MULTILINE = TextSelector(TextSelectorConfig(multiline=True))
+
+CONF_METHOD = "method"
+CONF_LOGIN_URL = "login_url"
+METHOD_SIGN_IN = "sign_in"
+METHOD_COOKIES = "cookies"
+_METHOD_SELECTOR = SelectSelector(
+    SelectSelectorConfig(
+        options=[METHOD_SIGN_IN, METHOD_COOKIES],
+        translation_key="method",
+        mode=SelectSelectorMode.LIST,
+    )
+)
 
 
 async def _validate(region: str, cookies: dict[str, str], token: str) -> tuple[dict[str, str], str | None]:
@@ -94,21 +119,145 @@ class KindleConfigFlow(ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
 
-    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
-        """Ask for region, cookies and device token."""
-        errors: dict[str, str] = {}
+    def __init__(self) -> None:
+        """Set up flow state."""
+        self._region: str = DEFAULT_REGION
+        self._login: LoginRequest | None = None
+
+    # ----- shared steps -------------------------------------------------
+
+    def _existing_entry(self) -> ConfigEntry | None:
+        if self.source == SOURCE_REAUTH:
+            return self._get_reauth_entry()
+        if self.source == SOURCE_RECONFIGURE:
+            return self._get_reconfigure_entry()
+        return None
+
+    async def _async_finish(
+        self, cookies: dict[str, str], token: str, extra: dict[str, Any]
+    ) -> ConfigFlowResult:
+        """Create the entry, or update the one being reconnected."""
+        entry = self._existing_entry()
+        if entry is None:
+            ubid = next((v for k, v in cookies.items() if k.startswith("ubid-")), None)
+            await self.async_set_unique_id(f"{self._region}-{ubid or 'account'}")
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(
+                title=f"Kindle ({self._region.upper()})",
+                data={
+                    CONF_REGION: self._region,
+                    CONF_COOKIES: cookies,
+                    CONF_DEVICE_TOKEN: token,
+                    **extra,
+                },
+            )
+        old_refresh = entry.data.get(CONF_REFRESH_TOKEN)
+        data = {**entry.data, CONF_COOKIES: cookies, CONF_DEVICE_TOKEN: token, **extra}
+        if CONF_REFRESH_TOKEN not in extra:
+            # Back to pasted cookies: drop the device sign-in.
+            data.pop(CONF_REFRESH_TOKEN, None)
+            data.pop(CONF_COOKIES_REFRESHED, None)
+        if old_refresh and old_refresh != data.get(CONF_REFRESH_TOKEN):
+            # Tidy up the old device on the Amazon account, if it still exists.
+            try:
+                await async_deregister(entry.data[CONF_REGION], old_refresh)
+            except KindleError as err:
+                _LOGGER.debug("Old device not removed: %s", err)
+        return self.async_update_reload_and_abort(entry, data=data)
+
+    async def async_step_method(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Choose Amazon sign-in or pasted cookies."""
         if user_input is not None:
-            region = user_input[CONF_REGION]
+            if user_input[CONF_METHOD] == METHOD_SIGN_IN:
+                return await self.async_step_amazon_login()
+            return await self.async_step_cookies()
+        return self.async_show_form(
+            step_id="method",
+            data_schema=vol.Schema(
+                {vol.Required(CONF_METHOD, default=METHOD_SIGN_IN): _METHOD_SELECTOR}
+            ),
+        )
+
+    async def async_step_amazon_login(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Sign in to Amazon in the browser, then paste the final address."""
+        errors: dict[str, str] = {}
+        if self._login is None:
+            self._login = build_login_url(self._region)
+        if user_input is not None:
+            code = parse_authorization_code(user_input[CONF_LOGIN_URL])
+            if not code:
+                errors[CONF_LOGIN_URL] = "invalid_login_url"
+            else:
+                login, self._login = self._login, None
+                try:
+                    registration = await async_register_device(self._region, code, login)
+                except KindleAuthError:
+                    errors["base"] = "login_failed"
+                except KindleError:
+                    errors["base"] = "cannot_connect"
+                else:
+                    errors, _ = await _validate(self._region, registration.cookies, "")
+                    if not errors:
+                        return await self._async_finish(
+                            registration.cookies,
+                            "",
+                            {
+                                CONF_REFRESH_TOKEN: registration.refresh_token,
+                                CONF_COOKIES_REFRESHED: dt_util.utcnow().isoformat(),
+                            },
+                        )
+                    # The device works but the reader didn't accept its cookies.
+                    try:
+                        await async_deregister(self._region, registration.refresh_token)
+                    except KindleError:
+                        pass
+                    if CONF_COOKIES in errors:
+                        errors = {"base": "reader_rejected"}
+                if self._login is None:
+                    # A code works once: offer a new link.
+                    self._login = build_login_url(self._region)
+        return self.async_show_form(
+            step_id="amazon_login",
+            data_schema=vol.Schema({vol.Required(CONF_LOGIN_URL): _MULTILINE}),
+            description_placeholders={"url": self._login.url},
+            errors=errors,
+        )
+
+    async def async_step_cookies(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Paste a Cookie header (expires after about two weeks)."""
+        errors: dict[str, str] = {}
+        entry = self._existing_entry()
+        if user_input is not None:
             cookies = parse_cookie_header(user_input[CONF_COOKIES])
-            token = parse_device_token(user_input.get(CONF_DEVICE_TOKEN) or "")
-            errors, ubid = await _validate(region, cookies, token)
+            raw_token = (user_input.get(CONF_DEVICE_TOKEN) or "").strip()
+            if raw_token:
+                token = parse_device_token(raw_token)
+            else:
+                token = entry.data.get(CONF_DEVICE_TOKEN, "") if entry else ""
+            errors, _ = await _validate(self._region, cookies, token)
             if not errors:
-                await self.async_set_unique_id(f"{region}-{ubid or 'account'}")
-                self._abort_if_unique_id_configured()
-                return self.async_create_entry(
-                    title=f"Kindle ({region.upper()})",
-                    data={CONF_REGION: region, CONF_COOKIES: cookies, CONF_DEVICE_TOKEN: token},
-                )
+                return await self._async_finish(cookies, token, {})
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_COOKIES): _MULTILINE,
+                vol.Optional(CONF_DEVICE_TOKEN): _MULTILINE,
+            }
+        )
+        return self.async_show_form(step_id="cookies", data_schema=schema, errors=errors)
+
+    # ----- entry points ---------------------------------------------------
+
+    async def async_step_user(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Pick the Amazon store, then how to sign in."""
+        if user_input is not None:
+            self._region = user_input[CONF_REGION]
+            return await self.async_step_method()
         schema = vol.Schema(
             {
                 vol.Required(CONF_REGION, default=DEFAULT_REGION): SelectSelector(
@@ -118,39 +267,29 @@ class KindleConfigFlow(ConfigFlow, domain=DOMAIN):
                         mode=SelectSelectorMode.DROPDOWN,
                     )
                 ),
-                vol.Required(CONF_COOKIES): _MULTILINE,
-                vol.Optional(CONF_DEVICE_TOKEN): _MULTILINE,
             }
         )
-        return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
+        return self.async_show_form(step_id="user", data_schema=schema)
 
     async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
-        """Start re-authentication when cookies expire."""
+        """Start re-authentication when the sign-in stops working."""
+        self._region = entry_data[CONF_REGION]
         return await self.async_step_reauth_confirm()
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Ask for fresh cookies (and token)."""
-        entry = self._get_reauth_entry()
-        errors: dict[str, str] = {}
+        """Explain, then choose how to sign in again."""
         if user_input is not None:
-            cookies = parse_cookie_header(user_input[CONF_COOKIES])
-            raw_token = (user_input.get(CONF_DEVICE_TOKEN) or "").strip()
-            token = parse_device_token(raw_token) if raw_token else entry.data.get(CONF_DEVICE_TOKEN, "")
-            errors, _ = await _validate(entry.data[CONF_REGION], cookies, token)
-            if not errors:
-                return self.async_update_reload_and_abort(
-                    entry,
-                    data={**entry.data, CONF_COOKIES: cookies, CONF_DEVICE_TOKEN: token},
-                )
-        schema = vol.Schema(
-            {
-                vol.Required(CONF_COOKIES): _MULTILINE,
-                vol.Optional(CONF_DEVICE_TOKEN): _MULTILINE,
-            }
-        )
-        return self.async_show_form(step_id="reauth_confirm", data_schema=schema, errors=errors)
+            return await self.async_step_method()
+        return self.async_show_form(step_id="reauth_confirm")
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Change how this entry signs in (for example, switch to Amazon sign-in)."""
+        self._region = self._get_reconfigure_entry().data[CONF_REGION]
+        return await self.async_step_method()
 
     @staticmethod
     @callback

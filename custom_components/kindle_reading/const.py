@@ -7,6 +7,9 @@ DOMAIN = "kindle_reading"
 CONF_REGION = "region"
 CONF_COOKIES = "cookies"
 CONF_DEVICE_TOKEN = "device_token"
+# Long-lived sign-in (device registration).
+CONF_REFRESH_TOKEN = "refresh_token"
+CONF_COOKIES_REFRESHED = "cookies_refreshed"
 
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_READING_SPEED = "reading_speed"
@@ -41,3 +44,7 @@ REGIONS: dict[str, str] = {
 DEFAULT_REGION = "uk"
 
 STORAGE_VERSION = 1
+
+# Amazon cookies last about 14 days; with a refresh token, mint new ones
+# well before that.
+COOKIE_REFRESH_DAYS = 5

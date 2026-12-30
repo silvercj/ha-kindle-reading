@@ -24,6 +24,14 @@ COOKIES = "cookie: session-id=123-456; ubid-acbuk=999; at-acbuk=Atza|abc; x-acbu
 TOKEN_URL = "https://read.amazon.co.uk/service/web/register/getDeviceToken?serialNumber=A2CTOKEN&deviceType=A2CTOKEN"
 
 
+async def _to_cookies_step(hass, result):
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"region": "uk"})
+    assert result["step_id"] == "method"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"method": "cookies"})
+    assert result["step_id"] == "cookies"
+    return result
+
+
 def lib(n=2):
     return [
         LibraryBook("B01", "Book One", ["Ann Author"], "https://img/1.jpg", "PURCHASE", "EBOOK"),
@@ -78,8 +86,9 @@ async def test_config_flow(hass: HomeAssistant):
         patch.object(KindleClient, "async_get_progress", AsyncMock()),
         patch("custom_components.kindle_reading.async_setup_entry", AsyncMock(return_value=True)),
     ):
+        result = await _to_cookies_step(hass, result)
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"region": "uk", "cookies": COOKIES, "device_token": TOKEN_URL}
+            result["flow_id"], {"cookies": COOKIES, "device_token": TOKEN_URL}
         )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert result["data"]["device_token"] == "A2CTOKEN"
@@ -88,13 +97,14 @@ async def test_config_flow(hass: HomeAssistant):
 
 async def test_config_flow_bad_cookies(hass: HomeAssistant):
     result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    result = await _to_cookies_step(hass, result)
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], {"region": "uk", "cookies": "foo=bar", "device_token": "x"}
+        result["flow_id"], {"cookies": "foo=bar", "device_token": "x"}
     )
     assert result["errors"] == {"cookies": "missing_cookies"}
     with patch.object(KindleClient, "async_get_library", AsyncMock(side_effect=KindleAuthError("x"))):
         result = await hass.config_entries.flow.async_configure(
-            result["flow_id"], {"region": "uk", "cookies": COOKIES, "device_token": "x"}
+            result["flow_id"], {"cookies": COOKIES, "device_token": "x"}
         )
     assert result["errors"] == {"cookies": "invalid_auth"}
 
